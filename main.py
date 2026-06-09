@@ -1,7 +1,10 @@
 import os
+import io
+import zipfile
 import tempfile
-from fastapi import FastAPI, UploadFile, File, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from typing import List
 from markitdown import MarkItDown
 
 app = FastAPI(title="MarkItDown Web")
@@ -35,7 +38,7 @@ HTML = """
       border-radius: 16px;
       padding: 32px;
       width: 100%;
-      max-width: 720px;
+      max-width: 760px;
     }
     .drop-zone {
       border: 2px dashed #3b3f5c;
@@ -52,7 +55,30 @@ HTML = """
     }
     .drop-icon { font-size: 2.5rem; margin-bottom: 12px; }
     .drop-text { color: #94a3b8; font-size: 0.9rem; margin-top: 6px; }
-    .file-name { margin-top: 12px; color: #7c3aed; font-weight: 600; font-size: 0.9rem; }
+
+    /* File list */
+    .file-list { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
+    .file-item {
+      display: flex; align-items: center; justify-content: space-between;
+      background: #12141f; border: 1px solid #2d3148; border-radius: 8px;
+      padding: 10px 14px; font-size: 0.85rem;
+    }
+    .file-item-name { color: #a78bfa; font-weight: 500; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-right: 10px; }
+    .file-item-status { font-size: 0.8rem; color: #64748b; white-space: nowrap; }
+    .file-item-status.done { color: #34d399; }
+    .file-item-status.error { color: #f87171; }
+    .file-item-status.processing { color: #fbbf24; }
+    .remove-btn { background: none; border: none; color: #64748b; cursor: pointer; font-size: 1rem; margin-left: 8px; padding: 0 4px; }
+    .remove-btn:hover { color: #f87171; }
+
+    .formats {
+      display: flex; flex-wrap: wrap; gap: 8px;
+      margin-top: 20px; justify-content: center;
+    }
+    .fmt-badge {
+      background: #2d3148; border-radius: 6px;
+      padding: 4px 10px; font-size: 0.75rem; color: #94a3b8;
+    }
     .btn {
       width: 100%;
       margin-top: 20px;
@@ -68,60 +94,45 @@ HTML = """
     }
     .btn:hover { background: #6d28d9; }
     .btn:disabled { background: #3b3f5c; cursor: not-allowed; }
-    .formats {
-      display: flex; flex-wrap: wrap; gap: 8px;
-      margin-top: 20px; justify-content: center;
-    }
-    .fmt-badge {
-      background: #2d3148; border-radius: 6px;
-      padding: 4px 10px; font-size: 0.75rem; color: #94a3b8;
-    }
-    .result-section { margin-top: 32px; display: none; }
-    .result-section h2 { font-size: 1.1rem; margin-bottom: 12px; color: #a78bfa; }
-    .result-box {
-      background: #0f1117;
-      border: 1px solid #2d3148;
-      border-radius: 10px;
-      padding: 20px;
-      font-family: 'Courier New', monospace;
-      font-size: 0.85rem;
-      line-height: 1.6;
-      white-space: pre-wrap;
-      max-height: 400px;
-      overflow-y: auto;
-      color: #c7d2fe;
-    }
-    .copy-btn {
-      margin-top: 12px;
-      padding: 8px 20px;
-      background: #2d3148;
-      color: #a78bfa;
-      border: 1px solid #3b3f5c;
-      border-radius: 8px;
-      cursor: pointer;
-      font-size: 0.85rem;
-      transition: background .2s;
-    }
-    .copy-btn:hover { background: #3b3f5c; }
     .loader {
-      display: none;
-      text-align: center;
-      margin-top: 20px;
-      color: #94a3b8;
-      font-size: 0.9rem;
+      display: none; text-align: center;
+      margin-top: 16px; color: #94a3b8; font-size: 0.9rem;
     }
     .loader::before {
-      content: '';
-      display: block;
-      width: 32px; height: 32px;
-      border: 3px solid #3b3f5c;
-      border-top-color: #7c3aed;
-      border-radius: 50%;
-      animation: spin .8s linear infinite;
-      margin: 0 auto 10px;
+      content: ''; display: block;
+      width: 28px; height: 28px;
+      border: 3px solid #3b3f5c; border-top-color: #7c3aed;
+      border-radius: 50%; animation: spin .8s linear infinite;
+      margin: 0 auto 8px;
     }
     @keyframes spin { to { transform: rotate(360deg); } }
-    .error { color: #f87171; margin-top: 14px; font-size: 0.88rem; display:none; }
+    .error-global { color: #f87171; margin-top: 14px; font-size: 0.88rem; display:none; }
+
+    /* Results */
+    .result-section { margin-top: 28px; display: none; }
+    .result-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+    .result-header h2 { font-size: 1.05rem; color: #a78bfa; }
+    .result-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+    .tab-btn {
+      padding: 5px 14px; border-radius: 6px; border: 1px solid #3b3f5c;
+      background: #12141f; color: #94a3b8; font-size: 0.8rem; cursor: pointer; transition: all .15s;
+    }
+    .tab-btn.active { background: #7c3aed; border-color: #7c3aed; color: white; }
+    .result-box {
+      background: #0f1117; border: 1px solid #2d3148; border-radius: 10px;
+      padding: 20px; font-family: 'Courier New', monospace; font-size: 0.82rem;
+      line-height: 1.7; white-space: pre-wrap; max-height: 380px;
+      overflow-y: auto; color: #c7d2fe;
+    }
+    .action-row { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
+    .action-btn {
+      padding: 8px 18px; background: #2d3148; color: #a78bfa;
+      border: 1px solid #3b3f5c; border-radius: 8px; cursor: pointer;
+      font-size: 0.85rem; transition: background .2s; white-space: nowrap;
+    }
+    .action-btn:hover { background: #3b3f5c; }
+    .action-btn.primary { background: #7c3aed; border-color: #7c3aed; color: white; }
+    .action-btn.primary:hover { background: #6d28d9; }
   </style>
 </head>
 <body>
@@ -130,12 +141,14 @@ HTML = """
 
   <div class="card">
     <div class="drop-zone" id="dropZone">
-      <input type="file" id="fileInput" accept=".pdf,.docx,.doc,.pptx,.ppt,.xlsx,.xls,.csv,.html,.htm,.txt,.xml,.jpg,.jpeg,.png,.wav,.mp3" />
-      <div class="drop-icon">📄</div>
-      <div><strong>Kéo thả file vào đây</strong> hoặc click để chọn</div>
-      <div class="drop-text">PDF, Word, Excel, PowerPoint, ảnh, audio...</div>
-      <div class="file-name" id="fileName"></div>
+      <input type="file" id="fileInput" multiple
+        accept=".pdf,.docx,.doc,.pptx,.ppt,.xlsx,.xls,.csv,.html,.htm,.txt,.xml,.jpg,.jpeg,.png,.wav,.mp3" />
+      <div class="drop-icon">📂</div>
+      <div><strong>Kéo thả nhiều file vào đây</strong> hoặc click để chọn</div>
+      <div class="drop-text">Hỗ trợ chọn nhiều file cùng lúc</div>
     </div>
+
+    <div class="file-list" id="fileList"></div>
 
     <div class="formats">
       <span class="fmt-badge">PDF</span><span class="fmt-badge">DOCX</span>
@@ -145,14 +158,17 @@ HTML = """
       <span class="fmt-badge">MP3/WAV</span>
     </div>
 
-    <button class="btn" id="convertBtn" disabled onclick="convert()">⚡ Convert to Markdown</button>
-    <div class="loader" id="loader">Đang chuyển đổi...</div>
-    <div class="error" id="errorMsg"></div>
+    <button class="btn" id="convertBtn" disabled onclick="convertAll()">⚡ Convert tất cả</button>
+    <div class="loader" id="loader">Đang xử lý...</div>
+    <div class="error-global" id="errorMsg"></div>
 
     <div class="result-section" id="resultSection">
-      <h2>📋 Kết quả Markdown</h2>
+      <div class="result-header">
+        <h2>📋 Kết quả</h2>
+        <div class="result-tabs" id="tabs"></div>
+      </div>
       <div class="result-box" id="resultBox"></div>
-      <button class="copy-btn" onclick="copyResult()">📋 Copy Markdown</button>
+      <div class="action-row" id="actionRow"></div>
     </div>
   </div>
 
@@ -160,63 +176,177 @@ HTML = """
     const fileInput = document.getElementById('fileInput');
     const dropZone = document.getElementById('dropZone');
     const convertBtn = document.getElementById('convertBtn');
-    const fileName = document.getElementById('fileName');
-    let selectedFile = null;
+    const fileListEl = document.getElementById('fileList');
+    let selectedFiles = [];
+    let results = {}; // filename -> markdown text
+    let activeTab = null;
 
-    fileInput.addEventListener('change', () => {
-      selectedFile = fileInput.files[0];
-      if (selectedFile) {
-        fileName.textContent = '✅ ' + selectedFile.name;
-        convertBtn.disabled = false;
+    function renderFileList() {
+      fileListEl.innerHTML = '';
+      selectedFiles.forEach((f, i) => {
+        const item = document.createElement('div');
+        item.className = 'file-item';
+        item.id = 'file-item-' + i;
+        item.innerHTML = `
+          <span class="file-item-name" title="${f.name}">${f.name}</span>
+          <span class="file-item-status" id="status-${i}">Chờ xử lý</span>
+          <button class="remove-btn" onclick="removeFile(${i})" title="Xoá">✕</button>
+        `;
+        fileListEl.appendChild(item);
+      });
+      convertBtn.disabled = selectedFiles.length === 0;
+    }
+
+    function addFiles(files) {
+      const existing = new Set(selectedFiles.map(f => f.name));
+      for (const f of files) {
+        if (!existing.has(f.name)) selectedFiles.push(f);
       }
-    });
+      renderFileList();
+    }
 
+    function removeFile(i) {
+      selectedFiles.splice(i, 1);
+      renderFileList();
+    }
+
+    fileInput.addEventListener('change', () => addFiles(fileInput.files));
     dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('dragover'); });
     dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
     dropZone.addEventListener('drop', e => {
       e.preventDefault(); dropZone.classList.remove('dragover');
-      selectedFile = e.dataTransfer.files[0];
-      if (selectedFile) {
-        fileName.textContent = '✅ ' + selectedFile.name;
-        convertBtn.disabled = false;
-      }
+      addFiles(e.dataTransfer.files);
     });
 
-    async function convert() {
-      if (!selectedFile) return;
-      const loader = document.getElementById('loader');
-      const errorMsg = document.getElementById('errorMsg');
-      const resultSection = document.getElementById('resultSection');
-      const resultBox = document.getElementById('resultBox');
-
-      loader.style.display = 'block';
+    async function convertAll() {
+      if (!selectedFiles.length) return;
+      document.getElementById('loader').style.display = 'block';
+      document.getElementById('errorMsg').style.display = 'none';
+      document.getElementById('resultSection').style.display = 'none';
       convertBtn.disabled = true;
-      errorMsg.style.display = 'none';
-      resultSection.style.display = 'none';
+      results = {};
 
-      const formData = new FormData();
-      formData.append('file', selectedFile);
+      for (let i = 0; i < selectedFiles.length; i++) {
+        const f = selectedFiles[i];
+        const statusEl = document.getElementById('status-' + i);
+        statusEl.textContent = '⏳ Đang xử lý...';
+        statusEl.className = 'file-item-status processing';
 
-      try {
-        const res = await fetch('/convert', { method: 'POST', body: formData });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || 'Lỗi chuyển đổi');
-        resultBox.textContent = data.markdown;
-        resultSection.style.display = 'block';
-      } catch (err) {
-        errorMsg.textContent = '❌ ' + err.message;
-        errorMsg.style.display = 'block';
-      } finally {
-        loader.style.display = 'none';
-        convertBtn.disabled = false;
+        const formData = new FormData();
+        formData.append('file', f);
+        try {
+          const res = await fetch('/convert', { method: 'POST', body: formData });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || 'Lỗi');
+          results[f.name] = data.markdown;
+          statusEl.textContent = '✅ Xong';
+          statusEl.className = 'file-item-status done';
+        } catch (err) {
+          results[f.name] = null;
+          statusEl.textContent = '❌ Lỗi: ' + err.message;
+          statusEl.className = 'file-item-status error';
+        }
       }
+
+      document.getElementById('loader').style.display = 'none';
+      convertBtn.disabled = false;
+      renderResults();
     }
 
-    function copyResult() {
-      navigator.clipboard.writeText(document.getElementById('resultBox').textContent);
-      const btn = document.querySelector('.copy-btn');
-      btn.textContent = '✅ Đã copy!';
-      setTimeout(() => btn.textContent = '📋 Copy Markdown', 2000);
+    function renderResults() {
+      const successFiles = Object.keys(results).filter(k => results[k] !== null);
+      if (!successFiles.length) return;
+
+      const tabsEl = document.getElementById('tabs');
+      const resultBox = document.getElementById('resultBox');
+      const actionRow = document.getElementById('actionRow');
+      tabsEl.innerHTML = '';
+      actionRow.innerHTML = '';
+
+      successFiles.forEach((name, i) => {
+        const btn = document.createElement('button');
+        btn.className = 'tab-btn' + (i === 0 ? ' active' : '');
+        btn.textContent = name.length > 18 ? name.slice(0, 16) + '…' : name;
+        btn.title = name;
+        btn.onclick = () => switchTab(name);
+        tabsEl.appendChild(btn);
+      });
+
+      activeTab = successFiles[0];
+      resultBox.textContent = results[activeTab];
+
+      // Download current .txt button
+      const dlBtn = document.createElement('button');
+      dlBtn.className = 'action-btn primary';
+      dlBtn.id = 'dlSingle';
+      dlBtn.textContent = '⬇ Tải file .txt này';
+      dlBtn.onclick = downloadCurrent;
+      actionRow.appendChild(dlBtn);
+
+      // Copy button
+      const cpBtn = document.createElement('button');
+      cpBtn.className = 'action-btn';
+      cpBtn.textContent = '📋 Copy';
+      cpBtn.onclick = () => {
+        navigator.clipboard.writeText(resultBox.textContent);
+        cpBtn.textContent = '✅ Đã copy!';
+        setTimeout(() => cpBtn.textContent = '📋 Copy', 2000);
+      };
+      actionRow.appendChild(cpBtn);
+
+      // Download all as ZIP (only if multiple)
+      if (successFiles.length > 1) {
+        const dlAllBtn = document.createElement('button');
+        dlAllBtn.className = 'action-btn';
+        dlAllBtn.textContent = '📦 Tải tất cả (.zip)';
+        dlAllBtn.onclick = downloadAll;
+        actionRow.appendChild(dlAllBtn);
+      }
+
+      document.getElementById('resultSection').style.display = 'block';
+    }
+
+    function switchTab(name) {
+      activeTab = name;
+      document.getElementById('resultBox').textContent = results[name];
+      document.querySelectorAll('.tab-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.title === name || btn.textContent.replace('…','') === name.slice(0,16));
+      });
+    }
+
+    function downloadCurrent() {
+      if (!activeTab || !results[activeTab]) return;
+      const baseName = activeTab.replace(/\\.[^.]+$/, '');
+      downloadTxt(results[activeTab], baseName + '.txt');
+    }
+
+    function downloadTxt(content, filename) {
+      const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = filename; a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    async function downloadAll() {
+      // Build zip on client side using JSZip
+      const script = document.createElement('script');
+      script.src = 'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js';
+      script.onload = async () => {
+        const zip = new JSZip();
+        for (const [name, content] of Object.entries(results)) {
+          if (content) {
+            const baseName = name.replace(/\\.[^.]+$/, '');
+            zip.file(baseName + '.txt', content);
+          }
+        }
+        const blob = await zip.generateAsync({ type: 'blob' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = 'markitdown_results.zip'; a.click();
+        URL.revokeObjectURL(url);
+      };
+      document.head.appendChild(script);
     }
   </script>
 </body>
